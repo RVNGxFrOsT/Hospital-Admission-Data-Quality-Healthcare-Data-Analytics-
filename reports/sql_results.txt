@@ -1,0 +1,582 @@
+===== sql/01_schema_load.sql =====
+--------------
+-- MySQL 8.0. Run from the project root: mysql --local-infile=1 < sql/01_schema_load.sql
+--------------
+
+--------------
+-- Server needs local_infile=ON.
+--------------
+
+--------------
+DROP DATABASE IF EXISTS hospital_dq
+--------------
+
+--------------
+CREATE DATABASE hospital_dq CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+--------------
+
+--------------
+CREATE TABLE stg_admissions (
+  raw_id INT AUTO_INCREMENT PRIMARY KEY,          -- preserves file order
+  name VARCHAR(100), age SMALLINT, gender VARCHAR(10), blood_type VARCHAR(5),
+  medical_condition VARCHAR(30), date_of_admission VARCHAR(10), doctor VARCHAR(100),
+  hospital VARCHAR(150), insurance_provider VARCHAR(30), billing_amount DECIMAL(20,10),
+  room_number SMALLINT, admission_type VARCHAR(15), discharge_date VARCHAR(10),
+  medication VARCHAR(30), test_results VARCHAR(15)
+)
+--------------
+
+--------------
+LOAD DATA LOCAL INFILE 'data/raw/healthcare_dataset.csv'
+INTO TABLE stg_admissions
+CHARACTER SET utf8mb4
+FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'
+LINES TERMINATED BY '\r\n'
+IGNORE 1 LINES
+(name, age, gender, blood_type, medical_condition, date_of_admission, doctor, hospital,
+ insurance_provider, billing_amount, room_number, admission_type, discharge_date,
+ medication, test_results)
+--------------
+
+--------------
+SELECT COUNT(*) AS raw_rows FROM stg_admissions
+--------------
+
++----------+
+| raw_rows |
++----------+
+|    55500 |
++----------+
+===== sql/02_cleaning.sql =====
+--------------
+-- Same rules as python/cleaning.py: keep the first row of each record that matches on
+--------------
+
+--------------
+-- every column except Age.
+--------------
+
+--------------
+CREATE TABLE admissions AS
+WITH ranked AS (
+  SELECT s.*,
+         ROW_NUMBER() OVER (w ORDER BY raw_id) AS rn,
+         MIN(age) OVER w AS min_age,
+         MAX(age) OVER w AS max_age
+  FROM stg_admissions s
+  WINDOW w AS (PARTITION BY name, gender, blood_type, medical_condition, date_of_admission,
+               doctor, hospital, insurance_provider, billing_amount, room_number,
+               admission_type, discharge_date, medication, test_results)
+)
+SELECT ROW_NUMBER() OVER (ORDER BY raw_id) AS encounter_id,
+       age, gender, blood_type, medical_condition,
+       STR_TO_DATE(date_of_admission, '%m/%d/%Y') AS admission_date,
+       doctor,
+       REGEXP_REPLACE(
+         REGEXP_REPLACE(REGEXP_REPLACE(hospital, '^[ ,]+|[ ,]+$', ''),
+                        '^(and +)+|( +and)+$', '', 1, 0, 'i'),
+         '^[ ,]+|[ ,]+$', '') AS hospital,
+       insurance_provider,
+       ROUND(billing_amount, 2) AS billing_amount,
+       room_number, admission_type,
+       STR_TO_DATE(discharge_date, '%m/%d/%Y') AS discharge_date,
+       medication, test_results,
+       DATEDIFF(STR_TO_DATE(discharge_date, '%m/%d/%Y'),
+                STR_TO_DATE(date_of_admission, '%m/%d/%Y')) AS los_days,
+       IF(min_age <> max_age, 1, 0) AS age_conflict,
+       IF(billing_amount < 0, 1, 0) AS billing_exception
+FROM ranked
+WHERE rn = 1
+--------------
+
+--------------
+ALTER TABLE admissions ADD PRIMARY KEY (encounter_id), ADD INDEX ix_adm (admission_date),
+                       ADD INDEX ix_dis (discharge_date)
+--------------
+
+--------------
+-- Small dimensions and a calendar (star schema)
+--------------
+
+--------------
+CREATE TABLE dim_condition (condition_id INT AUTO_INCREMENT PRIMARY KEY, medical_condition VARCHAR(30) UNIQUE)
+--------------
+
+--------------
+INSERT INTO dim_condition (medical_condition) SELECT DISTINCT medical_condition FROM admissions ORDER BY 1
+--------------
+
+--------------
+CREATE TABLE dim_insurer (insurer_id INT AUTO_INCREMENT PRIMARY KEY, insurance_provider VARCHAR(30) UNIQUE)
+--------------
+
+--------------
+INSERT INTO dim_insurer (insurance_provider) SELECT DISTINCT insurance_provider FROM admissions ORDER BY 1
+--------------
+
+--------------
+SET SESSION cte_max_recursion_depth = 5000
+--------------
+
+--------------
+CREATE TABLE dim_date (d DATE PRIMARY KEY)
+WITH RECURSIVE cal (d) AS (
+  SELECT MIN(admission_date) FROM admissions
+  UNION ALL
+  SELECT d + INTERVAL 1 DAY FROM cal WHERE d < (SELECT MAX(discharge_date) FROM admissions)
+)
+SELECT d FROM cal
+--------------
+
+--------------
+SELECT COUNT(*) AS clean_rows, SUM(age_conflict) AS age_conflicts,
+       SUM(billing_exception) AS negative_bills FROM admissions
+--------------
+
++------------+---------------+----------------+
+| clean_rows | age_conflicts | negative_bills |
++------------+---------------+----------------+
+|      50000 |          4966 |             96 |
++------------+---------------+----------------+
+===== sql/03_kpis.sql =====
+--------------
+-- Q1: How much do duplicates inflate admissions and billing?
+--------------
+
+--------------
+SELECT r.rows_raw, c.rows_clean,
+       ROUND(100 * (r.rows_raw - c.rows_clean) / c.rows_clean, 2) AS admission_inflation_pct,
+       ROUND(100 * (r.bill_raw - c.bill_clean) / c.bill_clean, 2) AS billing_inflation_pct
+FROM (SELECT COUNT(*) rows_raw, SUM(billing_amount) bill_raw FROM stg_admissions) r
+CROSS JOIN (SELECT COUNT(*) rows_clean, SUM(billing_amount) bill_clean FROM admissions) c
+--------------
+
++----------+------------+-------------------------+-----------------------+
+| rows_raw | rows_clean | admission_inflation_pct | billing_inflation_pct |
++----------+------------+-------------------------+-----------------------+
+|    55500 |      50000 |                   11.00 |                 10.93 |
++----------+------------+-------------------------+-----------------------+
+--------------
+-- Q2: Baseline KPIs
+--------------
+
+--------------
+SELECT COUNT(*) AS admissions,
+       ROUND(AVG(los_days), 4) AS avg_los,
+       ROUND(SUM(billing_amount), 2) AS net_billing,
+       ROUND(AVG(billing_amount), 2) AS avg_billing,
+       ROUND(SUM(billing_amount) / SUM(los_days), 2) AS billing_per_day,
+       ROUND(100 * AVG(admission_type = 'Emergency'), 3) AS emergency_share_pct,
+       ROUND(100 * AVG(test_results = 'Abnormal'), 3) AS abnormal_share_pct,
+       ROUND(100 * AVG(billing_exception), 3) AS negative_billing_rate_pct
+FROM admissions
+--------------
+
++------------+---------+---------------+-------------+-----------------+---------------------+--------------------+---------------------------+
+| admissions | avg_los | net_billing   | avg_billing | billing_per_day | emergency_share_pct | abnormal_share_pct | negative_billing_rate_pct |
++------------+---------+---------------+-------------+-----------------+---------------------+--------------------+---------------------------+
+|      50000 | 15.5006 | 1277784576.87 |    25555.69 |         1648.69 |              32.778 |             33.544 |                     0.192 |
++------------+---------+---------------+-------------+-----------------+---------------------+--------------------+---------------------------+
+--------------
+-- Average and peak daily census (running total; first 30 days excluded as warm-up)
+--------------
+
+--------------
+WITH moves AS (
+  SELECT d, SUM(delta) AS delta FROM (
+    SELECT admission_date AS d, 1 AS delta FROM admissions
+    UNION ALL
+    SELECT discharge_date, -1 FROM admissions) x
+  GROUP BY d),
+census AS (
+  SELECT c.d, SUM(COALESCE(m.delta, 0)) OVER (ORDER BY c.d) AS patients
+  FROM dim_date c LEFT JOIN moves m ON m.d = c.d)
+SELECT ROUND(AVG(patients), 4) AS avg_daily_census, MAX(patients) AS peak_daily_census
+FROM census
+WHERE d BETWEEN (SELECT MIN(admission_date) + INTERVAL 30 DAY FROM admissions)
+            AND (SELECT MAX(admission_date) FROM admissions)
+--------------
+
++------------------+-------------------+
+| avg_daily_census | peak_daily_census |
++------------------+-------------------+
+|         424.2916 |               500 |
++------------------+-------------------+
+===== sql/04_analysis.sql =====
+--------------
+-- Q4: Monthly trend with month-on-month change and running total (complete months only)
+--------------
+
+--------------
+WITH m AS (
+  SELECT DATE_FORMAT(admission_date, '%Y-%m') AS ym, COUNT(*) AS admissions,
+         ROUND(AVG(los_days), 2) AS avg_los, ROUND(AVG(billing_amount), 0) AS avg_billing
+  FROM admissions
+  WHERE admission_date >= '2019-06-01' AND admission_date < '2024-05-01'
+  GROUP BY ym)
+SELECT ym, admissions,
+       ROUND(100 * (admissions / LAG(admissions) OVER (ORDER BY ym) - 1), 1) AS mom_pct,
+       SUM(admissions) OVER (ORDER BY ym) AS running_total, avg_los, avg_billing
+FROM m ORDER BY ym
+--------------
+
++---------+------------+---------+---------------+---------+-------------+
+| ym      | admissions | mom_pct | running_total | avg_los | avg_billing |
++---------+------------+---------+---------------+---------+-------------+
+| 2019-06 |        824 |    NULL |           824 |   15.46 |       26301 |
+| 2019-07 |        850 |     3.2 |          1674 |   15.88 |       25696 |
+| 2019-08 |        899 |     5.8 |          2573 |   15.58 |       25333 |
+| 2019-09 |        846 |    -5.9 |          3419 |   15.08 |       25211 |
+| 2019-10 |        905 |     7.0 |          4324 |   16.11 |       25933 |
+| 2019-11 |        862 |    -4.8 |          5186 |   15.32 |       25792 |
+| 2019-12 |        834 |    -3.2 |          6020 |   15.84 |       25560 |
+| 2020-01 |        852 |     2.2 |          6872 |   15.73 |       25767 |
+| 2020-02 |        799 |    -6.2 |          7671 |   15.51 |       25452 |
+| 2020-03 |        839 |     5.0 |          8510 |   15.35 |       25447 |
+| 2020-04 |        835 |    -0.5 |          9345 |   15.94 |       25226 |
+| 2020-05 |        878 |     5.1 |         10223 |   16.08 |       25398 |
+| 2020-06 |        842 |    -4.1 |         11065 |   15.95 |       25891 |
+| 2020-07 |        901 |     7.0 |         11966 |   15.43 |       24961 |
+| 2020-08 |        912 |     1.2 |         12878 |   15.32 |       25410 |
+| 2020-09 |        814 |   -10.7 |         13692 |   14.78 |       24922 |
+| 2020-10 |        862 |     5.9 |         14554 |   15.05 |       24948 |
+| 2020-11 |        811 |    -5.9 |         15365 |   15.58 |       25437 |
+| 2020-12 |        811 |     0.0 |         16176 |   15.63 |       26358 |
+| 2021-01 |        852 |     5.1 |         17028 |   15.81 |       25690 |
+| 2021-02 |        745 |   -12.6 |         17773 |   15.46 |       25461 |
+| 2021-03 |        870 |    16.8 |         18643 |   15.01 |       26101 |
+| 2021-04 |        796 |    -8.5 |         19439 |   15.95 |       25905 |
+| 2021-05 |        810 |     1.8 |         20249 |   15.14 |       25176 |
+| 2021-06 |        823 |     1.6 |         21072 |   16.02 |       25897 |
+| 2021-07 |        885 |     7.5 |         21957 |   15.60 |       25875 |
+| 2021-08 |        806 |    -8.9 |         22763 |   15.88 |       25159 |
+| 2021-09 |        799 |    -0.9 |         23562 |   14.82 |       25053 |
+| 2021-10 |        810 |     1.4 |         24372 |   15.00 |       26566 |
+| 2021-11 |        824 |     1.7 |         25196 |   15.53 |       25570 |
+| 2021-12 |        863 |     4.7 |         26059 |   15.23 |       25137 |
+| 2022-01 |        880 |     2.0 |         26939 |   15.34 |       25674 |
+| 2022-02 |        693 |   -21.3 |         27632 |   15.08 |       25043 |
+| 2022-03 |        851 |    22.8 |         28483 |   15.50 |       25660 |
+| 2022-04 |        783 |    -8.0 |         29266 |   15.02 |       25641 |
+| 2022-05 |        812 |     3.7 |         30078 |   15.65 |       25376 |
+| 2022-06 |        879 |     8.3 |         30957 |   14.80 |       25350 |
+| 2022-07 |        842 |    -4.2 |         31799 |   15.60 |       25898 |
+| 2022-08 |        865 |     2.7 |         32664 |   15.83 |       25117 |
+| 2022-09 |        832 |    -3.8 |         33496 |   15.72 |       25712 |
+| 2022-10 |        818 |    -1.7 |         34314 |   15.15 |       25454 |
+| 2022-11 |        803 |    -1.8 |         35117 |   15.13 |       26347 |
+| 2022-12 |        878 |     9.3 |         35995 |   15.75 |       25035 |
+| 2023-01 |        835 |    -4.9 |         36830 |   15.43 |       25977 |
+| 2023-02 |        795 |    -4.8 |         37625 |   15.54 |       25435 |
+| 2023-03 |        827 |     4.0 |         38452 |   15.80 |       24523 |
+| 2023-04 |        807 |    -2.4 |         39259 |   15.51 |       25470 |
+| 2023-05 |        840 |     4.1 |         40099 |   15.58 |       24648 |
+| 2023-06 |        861 |     2.5 |         40960 |   15.43 |       26162 |
+| 2023-07 |        822 |    -4.5 |         41782 |   15.37 |       25087 |
+| 2023-08 |        871 |     6.0 |         42653 |   15.57 |       25732 |
+| 2023-09 |        831 |    -4.6 |         43484 |   15.72 |       25543 |
+| 2023-10 |        799 |    -3.9 |         44283 |   15.29 |       26799 |
+| 2023-11 |        808 |     1.1 |         45091 |   15.50 |       25715 |
+| 2023-12 |        833 |     3.1 |         45924 |   15.14 |       25935 |
+| 2024-01 |        825 |    -1.0 |         46749 |   15.59 |       25820 |
+| 2024-02 |        792 |    -4.0 |         47541 |   15.60 |       25680 |
+| 2024-03 |        811 |     2.4 |         48352 |   15.84 |       25273 |
+| 2024-04 |        843 |     3.9 |         49195 |   16.22 |       24883 |
++---------+------------+---------+---------------+---------+-------------+
+--------------
+-- Q6: Weekday pattern
+--------------
+
+--------------
+SELECT DAYNAME(admission_date) AS weekday, COUNT(*) AS admissions,
+       ROUND(100 * COUNT(*) / SUM(COUNT(*)) OVER (), 2) AS share_pct
+FROM admissions GROUP BY weekday, WEEKDAY(admission_date) ORDER BY WEEKDAY(admission_date)
+--------------
+
++-----------+------------+-----------+
+| weekday   | admissions | share_pct |
++-----------+------------+-----------+
+| Monday    |       7065 |     14.13 |
+| Tuesday   |       7160 |     14.32 |
+| Wednesday |       7191 |     14.38 |
+| Thursday  |       7168 |     14.34 |
+| Friday    |       7138 |     14.28 |
+| Saturday  |       7137 |     14.27 |
+| Sunday    |       7141 |     14.28 |
++-----------+------------+-----------+
+--------------
+-- Q7: Billing by insurer (INNER JOIN, RANK, percentage of total)
+--------------
+
+--------------
+SELECT i.insurance_provider, COUNT(*) AS admissions,
+       ROUND(AVG(a.billing_amount), 2) AS avg_billing,
+       ROUND(100 * SUM(a.billing_amount) / SUM(SUM(a.billing_amount)) OVER (), 2) AS billing_share_pct,
+       RANK() OVER (ORDER BY AVG(a.billing_amount) DESC) AS avg_rank
+FROM admissions a
+INNER JOIN dim_insurer i USING (insurance_provider)
+GROUP BY i.insurance_provider ORDER BY avg_rank
+--------------
+
++--------------------+------------+-------------+-------------------+----------+
+| insurance_provider | admissions | avg_billing | billing_share_pct | avg_rank |
++--------------------+------------+-------------+-------------------+----------+
+| Blue Cross         |      10001 |    25651.06 |             20.08 |        1 |
+| Medicare           |      10058 |    25625.80 |             20.17 |        2 |
+| Aetna              |       9848 |    25557.58 |             19.70 |        3 |
+| Cigna              |      10091 |    25530.74 |             20.16 |        4 |
+| UnitedHealthcare   |      10002 |    25413.15 |             19.89 |        5 |
++--------------------+------------+-------------+-------------------+----------+
+--------------
+-- Q8: Length of stay by admission type (HAVING guards against small groups)
+--------------
+
+--------------
+SELECT admission_type, COUNT(*) AS n, ROUND(AVG(los_days), 3) AS avg_los
+FROM admissions GROUP BY admission_type HAVING COUNT(*) >= 100 ORDER BY avg_los DESC
+--------------
+
++----------------+-------+---------+
+| admission_type | n     | avg_los |
++----------------+-------+---------+
+| Emergency      | 16389 |  15.596 |
+| Elective       | 16827 |  15.517 |
+| Urgent         | 16784 |  15.391 |
++----------------+-------+---------+
+--------------
+-- Q9: Admissions and billing by condition (LEFT JOIN keeps every condition)
+--------------
+
+--------------
+SELECT c.medical_condition, COUNT(a.encounter_id) AS admissions,
+       ROUND(AVG(a.billing_amount), 2) AS avg_billing, ROUND(SUM(a.billing_amount), 0) AS net_billing
+FROM dim_condition c
+LEFT JOIN admissions a ON a.medical_condition = c.medical_condition
+GROUP BY c.medical_condition ORDER BY net_billing DESC
+--------------
+
++-------------------+------------+-------------+-------------+
+| medical_condition | admissions | avg_billing | net_billing |
++-------------------+------------+-------------+-------------+
+| Diabetes          |       8384 |    25654.53 |   215087596 |
+| Arthritis         |       8439 |    25486.20 |   215078081 |
+| Obesity           |       8292 |    25784.00 |   213800950 |
+| Asthma            |       8272 |    25681.21 |   212434982 |
+| Hypertension      |       8319 |    25494.22 |   212086399 |
+| Cancer            |       8294 |    25234.70 |   209296569 |
++-------------------+------------+-------------+-------------+
+--------------
+-- Q10: Admission type by age group and gender (CASE pivot)
+--------------
+
+--------------
+SELECT CASE WHEN age < 18 THEN '13-17' WHEN age < 30 THEN '18-29' WHEN age < 45 THEN '30-44'
+            WHEN age < 60 THEN '45-59' WHEN age < 75 THEN '60-74' ELSE '75+' END AS age_band,
+       gender, COUNT(*) AS n,
+       ROUND(100 * AVG(admission_type = 'Emergency'), 1) AS emergency_pct,
+       ROUND(100 * AVG(admission_type = 'Urgent'), 1) AS urgent_pct,
+       ROUND(100 * AVG(admission_type = 'Elective'), 1) AS elective_pct
+FROM admissions GROUP BY age_band, gender ORDER BY age_band, gender
+--------------
+
++----------+--------+------+---------------+------------+--------------+
+| age_band | gender | n    | emergency_pct | urgent_pct | elective_pct |
++----------+--------+------+---------------+------------+--------------+
+| 18-29    | Female | 4347 |          34.0 |       32.9 |         33.1 |
+| 18-29    | Male   | 4355 |          32.4 |       34.0 |         33.6 |
+| 30-44    | Female | 5527 |          32.3 |       33.0 |         34.7 |
+| 30-44    | Male   | 5517 |          32.2 |       34.0 |         33.7 |
+| 45-59    | Female | 5535 |          32.4 |       32.8 |         34.8 |
+| 45-59    | Male   | 5637 |          32.1 |       34.3 |         33.6 |
+| 60-74    | Female | 5486 |          33.9 |       32.5 |         33.6 |
+| 60-74    | Male   | 5455 |          32.5 |       33.7 |         33.8 |
+| 75+      | Female | 4116 |          33.3 |       34.0 |         32.7 |
+| 75+      | Male   | 4025 |          33.0 |       34.7 |         32.3 |
++----------+--------+------+---------------+------------+--------------+
+--------------
+-- Q11: Medication mix within each condition
+--------------
+
+--------------
+SELECT medical_condition, medication, COUNT(*) AS n,
+       ROUND(100 * COUNT(*) / SUM(COUNT(*)) OVER (PARTITION BY medical_condition), 1) AS pct_of_condition
+FROM admissions GROUP BY medical_condition, medication ORDER BY medical_condition, medication
+--------------
+
++-------------------+-------------+------+------------------+
+| medical_condition | medication  | n    | pct_of_condition |
++-------------------+-------------+------+------------------+
+| Arthritis         | Aspirin     | 1733 |             20.5 |
+| Arthritis         | Ibuprofen   | 1660 |             19.7 |
+| Arthritis         | Lipitor     | 1663 |             19.7 |
+| Arthritis         | Paracetamol | 1698 |             20.1 |
+| Arthritis         | Penicillin  | 1685 |             20.0 |
+| Asthma            | Aspirin     | 1619 |             19.6 |
+| Asthma            | Ibuprofen   | 1620 |             19.6 |
+| Asthma            | Lipitor     | 1649 |             19.9 |
+| Asthma            | Paracetamol | 1705 |             20.6 |
+| Asthma            | Penicillin  | 1679 |             20.3 |
+| Cancer            | Aspirin     | 1607 |             19.4 |
+| Cancer            | Ibuprofen   | 1683 |             20.3 |
+| Cancer            | Lipitor     | 1725 |             20.8 |
+| Cancer            | Paracetamol | 1669 |             20.1 |
+| Cancer            | Penicillin  | 1610 |             19.4 |
+| Diabetes          | Aspirin     | 1681 |             20.1 |
+| Diabetes          | Ibuprofen   | 1679 |             20.0 |
+| Diabetes          | Lipitor     | 1702 |             20.3 |
+| Diabetes          | Paracetamol | 1627 |             19.4 |
+| Diabetes          | Penicillin  | 1695 |             20.2 |
+| Hypertension      | Aspirin     | 1683 |             20.2 |
+| Hypertension      | Ibuprofen   | 1696 |             20.4 |
+| Hypertension      | Lipitor     | 1658 |             19.9 |
+| Hypertension      | Paracetamol | 1669 |             20.1 |
+| Hypertension      | Penicillin  | 1613 |             19.4 |
+| Obesity           | Aspirin     | 1669 |             20.1 |
+| Obesity           | Ibuprofen   | 1665 |             20.1 |
+| Obesity           | Lipitor     | 1635 |             19.7 |
+| Obesity           | Paracetamol | 1610 |             19.4 |
+| Obesity           | Penicillin  | 1713 |             20.7 |
++-------------------+-------------+------+------------------+
+--------------
+-- Q15: Where are the negative bills?
+--------------
+
+--------------
+SELECT admission_type, insurance_provider, SUM(billing_exception) AS negative_bills,
+       ROUND(100 * AVG(billing_exception), 3) AS rate_pct
+FROM admissions GROUP BY admission_type, insurance_provider ORDER BY rate_pct DESC
+--------------
+
++----------------+--------------------+----------------+----------+
+| admission_type | insurance_provider | negative_bills | rate_pct |
++----------------+--------------------+----------------+----------+
+| Urgent         | Cigna              |             12 |    0.346 |
+| Urgent         | Aetna              |              8 |    0.252 |
+| Elective       | Blue Cross         |              8 |    0.236 |
+| Elective       | Aetna              |              8 |    0.236 |
+| Emergency      | UnitedHealthcare   |              7 |    0.215 |
+| Emergency      | Medicare           |              7 |    0.212 |
+| Urgent         | Medicare           |              7 |    0.204 |
+| Emergency      | Aetna              |              6 |    0.183 |
+| Emergency      | Cigna              |              6 |    0.183 |
+| Elective       | Medicare           |              6 |    0.180 |
+| Elective       | UnitedHealthcare   |              6 |    0.177 |
+| Urgent         | UnitedHealthcare   |              5 |    0.149 |
+| Urgent         | Blue Cross         |              4 |    0.120 |
+| Elective       | Cigna              |              4 |    0.120 |
+| Emergency      | Blue Cross         |              2 |    0.061 |
++----------------+--------------------+----------------+----------+
+--------------
+-- Q16: Ten busiest days by census
+--------------
+
+--------------
+WITH moves AS (
+  SELECT d, SUM(delta) AS delta FROM (
+    SELECT admission_date AS d, 1 AS delta FROM admissions
+    UNION ALL SELECT discharge_date, -1 FROM admissions) x
+  GROUP BY d),
+census AS (
+  SELECT c.d, SUM(COALESCE(m.delta, 0)) OVER (ORDER BY c.d) AS patients
+  FROM dim_date c LEFT JOIN moves m ON m.d = c.d)
+SELECT d AS census_date, patients FROM census ORDER BY patients DESC, d LIMIT 10
+--------------
+
++-------------+----------+
+| census_date | patients |
++-------------+----------+
+| 2019-10-27  |      500 |
+| 2019-11-01  |      499 |
+| 2019-10-31  |      497 |
+| 2019-10-26  |      496 |
+| 2019-10-28  |      495 |
+| 2019-10-29  |      495 |
+| 2019-11-04  |      495 |
+| 2019-10-30  |      494 |
+| 2019-11-07  |      490 |
+| 2019-11-05  |      488 |
++-------------+----------+
+--------------
+-- Q17: Long-stay share by condition, compared with the overall share (subquery)
+--------------
+
+--------------
+SELECT medical_condition,
+       ROUND(100 * AVG(los_days > 23), 2) AS long_stay_pct,
+       ROUND(100 * (SELECT AVG(los_days > 23) FROM admissions), 2) AS overall_pct
+FROM admissions GROUP BY medical_condition ORDER BY long_stay_pct DESC
+--------------
+
++-------------------+---------------+-------------+
+| medical_condition | long_stay_pct | overall_pct |
++-------------------+---------------+-------------+
+| Asthma            |         24.17 |       23.20 |
+| Arthritis         |         23.23 |       23.20 |
+| Obesity           |         23.13 |       23.20 |
+| Cancer            |         23.00 |       23.20 |
+| Hypertension      |         22.92 |       23.20 |
+| Diabetes          |         22.76 |       23.20 |
++-------------------+---------------+-------------+
+--------------
+-- Highest three bills per condition (ROW_NUMBER)
+--------------
+
+--------------
+WITH r AS (
+  SELECT medical_condition, encounter_id, billing_amount,
+         ROW_NUMBER() OVER (PARTITION BY medical_condition ORDER BY billing_amount DESC, encounter_id) AS rn
+  FROM admissions)
+SELECT * FROM r WHERE rn <= 3 ORDER BY medical_condition, rn
+--------------
+
++-------------------+--------------+----------------+----+
+| medical_condition | encounter_id | billing_amount | rn |
++-------------------+--------------+----------------+----+
+| Arthritis         |         6664 |       52170.04 |  1 |
+| Arthritis         |        32927 |       51975.97 |  2 |
+| Arthritis         |        33027 |       51633.86 |  3 |
+| Asthma            |         1575 |       52181.84 |  1 |
+| Asthma            |        39059 |       51714.30 |  2 |
+| Asthma            |        37118 |       51634.10 |  3 |
+| Cancer            |        34614 |       52373.03 |  1 |
+| Cancer            |        33118 |       52154.24 |  2 |
+| Cancer            |        34369 |       52102.24 |  3 |
+| Diabetes          |         7089 |       52211.85 |  1 |
+| Diabetes          |        10887 |       51986.08 |  2 |
+| Diabetes          |        44937 |       51848.20 |  3 |
+| Hypertension      |        36350 |       52764.28 |  1 |
+| Hypertension      |         5736 |       52271.66 |  2 |
+| Hypertension      |        19769 |       51958.13 |  3 |
+| Obesity           |        38314 |       52024.73 |  1 |
+| Obesity           |        44842 |       51501.65 |  2 |
+| Obesity           |          906 |       51441.73 |  3 |
++-------------------+--------------+----------------+----+
+===== sql/05_validation.sql =====
+--------------
+-- Every row should report 0 violations.
+--------------
+
+--------------
+SELECT 'duplicate records remain' AS check_name, COUNT(*) AS violations FROM (
+  SELECT 1 FROM admissions
+  GROUP BY gender, blood_type, medical_condition, admission_date, doctor, hospital,
+           insurance_provider, billing_amount, room_number, admission_type, discharge_date,
+           medication, test_results
+  HAVING COUNT(*) > 1) x
+UNION ALL SELECT 'discharge before admission', COUNT(*) FROM admissions WHERE discharge_date < admission_date
+UNION ALL SELECT 'LOS outside 1-30', COUNT(*) FROM admissions WHERE los_days NOT BETWEEN 1 AND 30
+UNION ALL SELECT 'age outside 0-120', COUNT(*) FROM admissions WHERE age NOT BETWEEN 0 AND 120
+UNION ALL SELECT 'null dates', COUNT(*) FROM admissions WHERE admission_date IS NULL OR discharge_date IS NULL
+UNION ALL SELECT 'unflagged negative bill', COUNT(*) FROM admissions WHERE billing_amount < 0 AND billing_exception = 0
+--------------
+
++----------------------------+------------+
+| check_name                 | violations |
++----------------------------+------------+
+| duplicate records remain   |          0 |
+| discharge before admission |          0 |
+| LOS outside 1-30           |          0 |
+| age outside 0-120          |          0 |
+| null dates                 |          0 |
+| unflagged negative bill    |          0 |
++----------------------------+------------+

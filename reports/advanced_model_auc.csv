@@ -1,0 +1,10 @@
+target,model,auc,sd
+Long stay (> 23 days),Logistic regression,0.5044596129669541,0.007023098102446183
+Long stay (> 23 days),Gradient boosting,0.49912647045617814,0.005693776679846266
+Long stay (> 23 days),Shuffled labels (null),0.49460544630028735,0.001831159488532925
+Abnormal test result,Logistic regression,0.4969536180551624,0.0073626812346452766
+Abnormal test result,Gradient boosting,0.4983891769873356,0.004509819050674918
+Abnormal test result,Shuffled labels (null),0.5054807475238203,0.006892180045310777
+Emergency admission,Logistic regression,0.5002117166396782,0.006046873294005443
+Emergency admission,Gradient boosting,0.4980866870251771,0.006108636127402279
+Emergency admission,Shuffled labels (null),0.49787590019847106,0.0051115587147270375

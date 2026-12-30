@@ -1,0 +1,26 @@
+{
+  "audit": {
+    "raw_rows": 55500,
+    "r1_exact_duplicates": 534,
+    "r2_age_conflict_duplicates": 4966,
+    "r4_hospital_names_fixed": 13090,
+    "clean_rows": 50000,
+    "negative_bills": 96,
+    "age_conflict_kept": 4966,
+    "long_stay_threshold": 23.0
+  },
+  "kpis": {
+    "admissions": 50000,
+    "avg_los": 15.50056,
+    "net_billing": 1277784576.87,
+    "avg_billing": 25555.6915374,
+    "median_billing": 25541.305,
+    "billing_per_day": 1648.6947269905086,
+    "avg_daily_census": 424.29159710628824,
+    "peak_daily_census": 500,
+    "emergency_share_pct": 32.778,
+    "abnormal_share_pct": 33.544000000000004,
+    "long_stay_share_pct": 23.200000000000003,
+    "negative_billing_rate_pct": 0.192
+  }
+}

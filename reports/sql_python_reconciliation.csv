@@ -1,0 +1,11 @@
+KPI,Python,SQL (DuckDB),abs difference,match (to 2 d.p.)
+Admissions,50000.0,50000.0,0.0,True
+Average stay (days),15.50056,15.5006,4.000000000026205e-05,True
+Net billing,1277784576.87,1277784576.87,0.0,True
+Average billing,25555.6915374,25555.69,0.001537399999506306,True
+Billing per inpatient day,1648.6947269905086,1648.69,0.0047269905085158825,True
+Emergency share (%),32.778,32.778,0.0,True
+Abnormal share (%),33.544000000000004,33.544,7.105427357601002e-15,True
+Negative billing rate (%),0.192,0.192,0.0,True
+Average daily census,424.29159710628824,424.2916,2.893711780416197e-06,True
+Peak daily census,500.0,500.0,0.0,True

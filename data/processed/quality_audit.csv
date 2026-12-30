@@ -1,0 +1,5 @@
+rule,rows_affected,action
+Exact duplicate rows removed,534,Removed
+Age-conflict copies removed,4966,Removed (assumption)
+Hospital names tidied,13090,Fixed
+Negative bills,96,Flagged and kept
